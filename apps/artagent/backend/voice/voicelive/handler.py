@@ -958,12 +958,22 @@ class VoiceLiveSDKHandler:
                     attributes=conn_attrs,
                 ) as conn_span:
                     self._credential = self._build_credential(self._settings)
-                    self._connection_cm = connect(
+                    connect_kwargs: dict[str, Any] = dict(
                         endpoint=self._settings.azure_voicelive_endpoint,
                         credential=self._credential,
                         model=self._settings.azure_voicelive_model,
                         connection_options=connection_options,
                     )
+                    # The SDK defaults to scope "https://ai.azure.com/.default",
+                    # but Cognitive Services endpoints require the cognitiveservices scope.
+                    if (
+                        not self._settings.has_api_key_auth
+                        and "cognitiveservices" in self._settings.azure_voicelive_endpoint
+                    ):
+                        connect_kwargs["credential_scopes"] = [
+                            "https://cognitiveservices.azure.com/.default"
+                        ]
+                    self._connection_cm = connect(**connect_kwargs)
                     self._connection = await self._connection_cm.__aenter__()
                     conn_span.set_attribute("voicelive.model", self._settings.azure_voicelive_model)
 
@@ -1293,6 +1303,17 @@ class VoiceLiveSDKHandler:
                     self._event_task = None
 
             if self._connection_cm:
+                # Cancel orchestrator greeting tasks BEFORE closing the VoiceLive
+                # connection to prevent the 350ms fallback task from writing to a
+                # transport that is already in CLOSING state (race condition).
+                if self._orchestrator:
+                    try:
+                        self._orchestrator.cleanup()
+                    except Exception:
+                        logger.debug("Failed to cleanup orchestrator", exc_info=True)
+                    finally:
+                        self._orchestrator = None
+
                 try:
                     with tracer.start_as_current_span(
                         "voicelive.connection.close",
@@ -1310,9 +1331,8 @@ class VoiceLiveSDKHandler:
                 finally:
                     self._connection_cm = None
                     self._connection = None
-
-            # Cleanup orchestrator resources (greeting tasks, references)
-            if self._orchestrator:
+            elif self._orchestrator:
+                # No connection to close, but still cleanup orchestrator
                 try:
                     self._orchestrator.cleanup()
                 except Exception:
@@ -1396,6 +1416,14 @@ class VoiceLiveSDKHandler:
                         exc_info=True,
                     )
                     return
+            if not hasattr(self, '_input_audio_log_count'):
+                self._input_audio_log_count = 0
+            self._input_audio_log_count += 1
+            if self._input_audio_log_count <= 3 or self._input_audio_log_count % 200 == 0:
+                logger.info(
+                    "[VoiceLive] Appending audio to input buffer: %d PCM16 bytes (chunk #%d) | session=%s",
+                    len(base64.b64decode(encoded)), self._input_audio_log_count, self.session_id,
+                )
             await self._connection.input_audio_buffer.append(audio=encoded)
             return
 
@@ -1455,8 +1483,15 @@ class VoiceLiveSDKHandler:
                         else str(etype) if etype else "unknown"
                     )
 
-                    # Add span event for each VoiceLive event (batched, not per-event spans)
-                    # Filter out high-frequency noisy events
+                    if event_count <= 5 or event_type_str not in (
+                        "response.audio_transcript.delta",
+                        "response.audio.delta",
+                    ):
+                        logger.info(
+                            "[VoiceLive] Event #%d: %s | session=%s",
+                            event_count, event_type_str, self.session_id,
+                        )
+
                     if event_type_str not in (
                         "response.audio_transcript.delta",
                         "response.audio.delta",
@@ -1734,9 +1769,17 @@ class VoiceLiveSDKHandler:
                 )
                 resampled = base64.b64encode(pcmu_bytes).decode("utf-8") if pcmu_bytes else None
             except Exception:
-                logger.debug("Audio bridge egress conversion failed", exc_info=True)
+                logger.info("Audio bridge egress conversion failed | session=%s", self.session_id, exc_info=True)
                 resampled = None
             if not resampled:
+                if not hasattr(self, '_egress_empty_count'):
+                    self._egress_empty_count = 0
+                self._egress_empty_count += 1
+                if self._egress_empty_count <= 3:
+                    logger.info(
+                        "[VoiceLive] Bridge returned empty PCMU (input=%d PCM16 bytes, empty #%d) | session=%s",
+                        len(pcm_bytes), self._egress_empty_count, self.session_id,
+                    )
                 return
         else:
             # Resample VoiceLive 24 kHz PCM to match ACS expectations.
