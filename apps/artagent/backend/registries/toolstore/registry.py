@@ -450,6 +450,28 @@ def initialize_tools() -> int:
                 "apps.artagent.backend.registries.toolstore.insurance.subro", fromlist=[""]
             ),
         ),
+        # Enbridge Voice POC tools (Move-In + AddressChange stub)
+        (
+            "enbridge.sap_tools",
+            lambda: __import__(
+                "apps.artagent.backend.registries.toolstore.enbridge.sap_tools",
+                fromlist=[""],
+            ),
+        ),
+        (
+            "enbridge.audit_tool",
+            lambda: __import__(
+                "apps.artagent.backend.registries.toolstore.enbridge.audit_tool",
+                fromlist=[""],
+            ),
+        ),
+        (
+            "enbridge.stub_tools",
+            lambda: __import__(
+                "apps.artagent.backend.registries.toolstore.enbridge.stub_tools",
+                fromlist=[""],
+            ),
+        ),
     ]
 
     failed_modules = []

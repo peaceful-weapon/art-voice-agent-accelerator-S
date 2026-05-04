@@ -1,0 +1,71 @@
+# ═══════════════════════════════════════════════════════════════════════════════
+# Enbridge Voice POC — Move-In Scenario
+# ═══════════════════════════════════════════════════════════════════════════════
+# Single-runtime persona-swap pattern: Greeter → MoveIn or AddressChange,
+# both can return to Greeter. No direct MoveIn ↔ AddressChange edge —
+# intent switches mid-call go back through the front door.
+# ═══════════════════════════════════════════════════════════════════════════════
+
+name: enbridge_movein
+description: |
+  Enbridge Gas inbound voice POC — Move-In flow with AddressChange stub,
+  routed by EnbGreeterAuthRouter.
+
+start_agent: EnbGreeterAuthRouter
+
+agents:
+  - EnbGreeterAuthRouter
+  - EnbMoveIn
+  - EnbAddressChange
+
+handoff_type: announced
+
+#                ┌───────────────────────────┐
+#                │   EnbGreeterAuthRouter    │ (entry; identity gate)
+#                └────────┬─────────┬────────┘
+#                         │         │
+#                         ▼         ▼
+#                ┌────────────┐  ┌──────────────────┐
+#                │  EnbMoveIn │  │ EnbAddressChange │ (stub)
+#                └─────┬──────┘  └────────┬─────────┘
+#                      │                  │
+#                      └────── back ──────┘
+#                              ▼
+#                     EnbGreeterAuthRouter
+
+handoffs:
+  - from: EnbGreeterAuthRouter
+    to: EnbMoveIn
+    tool: handoff_enb_movein
+    type: announced
+    share_context: true
+
+  - from: EnbGreeterAuthRouter
+    to: EnbAddressChange
+    tool: handoff_enb_address_change
+    type: announced
+    share_context: true
+
+  - from: EnbMoveIn
+    to: EnbGreeterAuthRouter
+    tool: handoff_enb_greeter
+    type: discrete
+    share_context: true
+
+  - from: EnbAddressChange
+    to: EnbGreeterAuthRouter
+    tool: handoff_enb_greeter
+    type: discrete
+    share_context: true
+
+generic_handoff:
+  enabled: true
+  default_type: announced
+  share_context: true
+  require_client_id: false
+
+agent_defaults:
+  institution_name: "Enbridge Gas"
+  industry: "utility"
+  region: "CA"
+  compliance_required: true

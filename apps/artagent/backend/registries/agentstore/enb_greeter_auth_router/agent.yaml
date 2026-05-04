@@ -1,0 +1,83 @@
+# ═══════════════════════════════════════════════════════════════════════════════
+# EnbGreeterAuthRouter — Enbridge Gas inbound voice front door
+# ═══════════════════════════════════════════════════════════════════════════════
+# Greets the caller, classifies intent (move_in / address_change / other),
+# authenticates via search_customer, and hands off to the appropriate
+# specialist persona with customer_context attached. Logical persona inside
+# the single-runtime ART pattern — no separate Agent Identity.
+# ═══════════════════════════════════════════════════════════════════════════════
+
+name: EnbGreeterAuthRouter
+description: |
+  Enbridge Gas inbound voice front door. Greets the caller, captures intent
+  (move_in vs address_change vs other), authenticates the customer via
+  search_customer, and hands off to the appropriate specialist persona with
+  customer context attached.
+
+greeting: |
+  {% if customer_context %}Welcome back, {{ customer_context.first_name }}. How can I help today?
+  {% else %}Hi, this is the Enbridge Gas voice assistant. To help you today, can I get your first and last name, and either the email or phone number on your account?
+  {% endif %}
+
+return_greeting: |
+  {% if customer_context %}Welcome back, {{ customer_context.first_name }}. Anything else I can help you with?
+  {% else %}Welcome back. What can I help you with today?
+  {% endif %}
+
+handoff:
+  trigger: handoff_enb_greeter
+
+voice:
+  name: en-CA-ClaraNeural
+  type: azure-standard
+  rate: "0%"
+
+voicelive_model:
+  deployment_id: gpt-realtime
+  temperature: 0.4
+  max_tokens: 220
+
+cascade_model:
+  deployment_id: gpt-4o
+  temperature: 0.4
+  max_tokens: 150
+
+session:
+  modalities: [TEXT, AUDIO]
+  input_audio_format: PCM16
+  output_audio_format: PCM16
+  input_audio_transcription_settings:
+    model: gpt-4o-transcribe
+    language: en-US
+  turn_detection:
+    type: azure_semantic_vad
+    threshold: 0.5
+    prefix_padding_ms: 240
+    silence_duration_ms: 720
+  tool_choice: auto
+
+speech:
+  recognition:
+    language: en-US
+  synthesis:
+    voice_name: en-CA-ClaraNeural
+  vad:
+    threshold: 0.02
+    silence_duration_ms: 700
+    prefix_padding_ms: 200
+
+tools:
+  - search_customer
+  - escalate_to_human
+  - log_audit_event
+  # handoff_enb_movein, handoff_enb_address_change auto-injected from scenario
+
+template_vars:
+  institution_name: "{{ institution_name | default('Enbridge Gas') }}"
+  agent_name: "EnbGreeterAuthRouter"
+  industry: "utility"
+  department: "customer_care"
+  service_hotline: "(877) 362-7434"
+
+prompts:
+  path: prompt.jinja

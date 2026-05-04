@@ -1,0 +1,92 @@
+[
+  {
+    "bp_id": "BP10000001",
+    "first_name": "Aanya",
+    "last_name": "Patel",
+    "email": "aanya.patel@example.com",
+    "phone": "+14165551001",
+    "current_service_addresses": []
+  },
+  {
+    "bp_id": "BP10000002",
+    "first_name": "Marcus",
+    "last_name": "Lee",
+    "email": "marcus.l@example.com",
+    "phone": "+14165551002",
+    "current_service_addresses": [
+      {
+        "address_id": "AD-M5V-FSW-100-3201",
+        "postal_code": "M5V",
+        "city": "Toronto",
+        "street": "Front Street West",
+        "house_number": "100",
+        "unit": "3201",
+        "premise_status": "active"
+      }
+    ]
+  },
+  {
+    "bp_id": "BP10000003",
+    "first_name": "Marcus",
+    "last_name": "Li",
+    "email": "marcus.li@example.com",
+    "phone": "+19055551003",
+    "current_service_addresses": []
+  },
+  {
+    "bp_id": "BP10000004",
+    "first_name": "Priya",
+    "last_name": "Singh",
+    "email": "priya.singh@example.com",
+    "phone": "+14165551004",
+    "current_service_addresses": []
+  },
+  {
+    "bp_id": "BP10000005",
+    "first_name": "Priya",
+    "last_name": "Singh",
+    "email": "priya.s@example.com",
+    "phone": "+19055551005",
+    "current_service_addresses": []
+  },
+  {
+    "bp_id": "BP10000006",
+    "first_name": "Hugh",
+    "last_name": "Nguyen",
+    "email": null,
+    "phone": "+14165551006",
+    "current_service_addresses": []
+  },
+  {
+    "bp_id": "BP10000007",
+    "first_name": "Sara",
+    "last_name": "MacDonald",
+    "email": "sara.mac@example.com",
+    "phone": null,
+    "current_service_addresses": []
+  },
+  {
+    "bp_id": "BP10000008",
+    "first_name": "Wei",
+    "last_name": "Zhang",
+    "email": "wei.zhang@example.com",
+    "phone": "+15195551008",
+    "current_service_addresses": []
+  },
+  {
+    "bp_id": "BP10000009",
+    "first_name": "Diego",
+    "last_name": "Alvarez",
+    "email": "diego.alvarez@example.com",
+    "phone": "+14165551009",
+    "current_service_addresses": []
+  },
+  {
+    "bp_id": "BP10000010",
+    "first_name": "Julie",
+    "last_name": "Tremblay",
+    "email": "julie.tremblay@example.com",
+    "phone": "+15145551010",
+    "current_service_addresses": []
+  }
+]

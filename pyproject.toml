@@ -334,6 +334,7 @@ dev = [
     "azure-ai-projects>=1.0.0",
     "ipykernel>=7.1.0",
     "ipywidgets>=8.1.8",
+    "jsonschema>=4.26.0",
     "pandas>=2.3.3",
 ]
 

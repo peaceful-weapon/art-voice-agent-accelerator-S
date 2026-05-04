@@ -1,0 +1,42 @@
+{
+  "M5V": {
+    "city": "Toronto",
+    "streets": {
+      "Front Street West": {
+        "100": [
+          {"address_id": "AD-M5V-FSW-100-3201", "unit": "3201", "premise_status": "active"},
+          {"address_id": "AD-M5V-FSW-100-3202", "unit": "3202", "premise_status": "vacant"}
+        ],
+        "200": [
+          {"address_id": "AD-M5V-FSW-200-1B", "unit": "1B", "premise_status": "active"}
+        ]
+      },
+      "King Street West": {
+        "550": [
+          {"address_id": "AD-M5V-KSW-550", "unit": null, "premise_status": "active"}
+        ]
+      }
+    }
+  },
+  "L4B": {
+    "city": "Richmond Hill",
+    "streets": {
+      "Major Mackenzie Drive East": {
+        "9000": [
+          {"address_id": "AD-L4B-MMD-9000", "unit": null, "premise_status": "active"},
+          {"address_id": "AD-L4B-MMD-9000-OLD", "unit": "REAR", "premise_status": "decommissioned"}
+        ]
+      }
+    }
+  },
+  "N2L": {
+    "city": "Waterloo",
+    "streets": {
+      "University Avenue West": {
+        "200": [
+          {"address_id": "AD-N2L-UAW-200", "unit": null, "premise_status": "active"}
+        ]
+      }
+    }
+  }
+}
