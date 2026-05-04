@@ -62,6 +62,7 @@ from lifecycle.steps import (
     register_agents_step,
     register_aoai_step,
     register_core_state_step,
+    register_enbridge_step,
     register_event_handlers_step,
     register_external_services_step,
     register_mcp_servers_step,
@@ -114,6 +115,7 @@ async def lifespan(app: FastAPI):
     register_aoai_step(manager, app)
     register_warmup_step(manager, app)  # deferred=True
     register_external_services_step(manager, app)
+    register_enbridge_step(manager, app)
     register_agents_step(manager, app)
     register_mcp_servers_step(manager, app)  # deferred=True
     register_event_handlers_step(manager, app)

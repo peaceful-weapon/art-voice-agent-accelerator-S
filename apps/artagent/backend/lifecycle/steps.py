@@ -344,6 +344,40 @@ def register_external_services_step(manager: LifecycleManager, app: FastAPI) -> 
     manager.add_step("services", start)
 
 
+# ============================================================================
+# Step 5b: Enbridge POC — Cosmos collections + indexes (Mongo on Cosmos vCore)
+# ============================================================================
+
+
+def register_enbridge_step(manager: LifecycleManager, app: FastAPI) -> None:
+    """
+    Idempotently create the 3 Enbridge collections + indexes at startup.
+
+    Runs after the main 'services' step so the Cosmos connection-string env
+    is guaranteed loaded.  Skipped silently when ENBRIDGE_BOOTSTRAP=0 (e.g.
+    in tests or when running ART without the Enbridge POC scenario).
+    """
+    if os.getenv("ENBRIDGE_BOOTSTRAP", "1") == "0":
+        logger.info("Enbridge bootstrap skipped (ENBRIDGE_BOOTSTRAP=0)")
+        return
+
+    async def start() -> None:
+        from apps.artagent.backend.src.services.enbridge.repositories._client import (
+            ensure_collections_and_indexes,
+        )
+
+        try:
+            await asyncio.to_thread(ensure_collections_and_indexes)
+            logger.info("Enbridge Cosmos collections + indexes ensured")
+        except Exception as exc:  # pragma: no cover - non-fatal
+            logger.warning(
+                "Enbridge bootstrap failed (POC will run with degraded persistence): %s",
+                exc,
+            )
+
+    manager.add_step("enbridge", start)
+
+
 async def _hydrate_phrases_from_cosmos(app: FastAPI) -> None:
     """Load speech recognition phrases from Cosmos DB."""
     cosmos_manager = getattr(app.state, "cosmos", None)
