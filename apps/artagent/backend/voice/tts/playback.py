@@ -12,7 +12,7 @@ This module consolidates all TTS logic and eliminates:
 
 Usage:
     from apps.artagent.backend.voice.tts import TTSPlayback
-    
+
     tts = TTSPlayback(context, app_state)
     await tts.speak("Hello, how can I help you?")
 """
@@ -21,6 +21,9 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
+import os
+import time
 import uuid
 from collections.abc import Callable
 from functools import partial
@@ -28,6 +31,8 @@ from typing import TYPE_CHECKING, Any
 
 from fastapi import WebSocket
 from fastapi.websockets import WebSocketState
+from opentelemetry import trace
+from opentelemetry.trace import SpanKind
 from utils.ml_logging import get_logger
 from utils.telemetry_decorators import add_speech_tts_metrics, trace_speech
 
@@ -40,8 +45,29 @@ if TYPE_CHECKING:
 # Audio sample rates
 SAMPLE_RATE_BROWSER = 48000  # Browser WebAudio prefers 48kHz
 SAMPLE_RATE_ACS = 16000  # ACS telephony uses 16kHz
+_PCM16_BYTES_PER_SAMPLE = 2
+
+# Streaming synthesis: when enabled, audio chunks are sent to the transport as
+# Azure renders them (low time-to-first-audio) instead of waiting for the entire
+# utterance. Toggle off (CASCADE_TTS_STREAMING=false) to fall back to blocking
+# synthesize-then-stream without a code change.
+_STREAMING_ENABLED = os.getenv("CASCADE_TTS_STREAMING", "true").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+    "on",
+)
+
+try:
+    _ACS_STOP_AUDIO_GRACE_SECONDS = max(
+        0.0,
+        float(os.getenv("CASCADE_ACS_STOP_AUDIO_GRACE_SECONDS", "2.0")),
+    )
+except ValueError:
+    _ACS_STOP_AUDIO_GRACE_SECONDS = 2.0
 
 logger = get_logger("voice.tts.playback")
+tracer = trace.get_tracer(__name__)
 
 
 def _ws_is_connected(ws: WebSocket) -> bool:
@@ -105,7 +131,10 @@ class TTSPlayback:
 
         self._app_state = app_state
         self._tts_lock = asyncio.Lock()
+        self._transport_send_lock = asyncio.Lock()
         self._is_playing = False
+        self._transport_playback_until = 0.0
+        self._last_transport_audio_sent_at = 0.0
 
     @property
     def context(self) -> VoiceSessionContext:
@@ -115,7 +144,25 @@ class TTSPlayback:
     @property
     def is_playing(self) -> bool:
         """Check if TTS is currently playing."""
-        return self._is_playing
+        return self._is_playing or time.perf_counter() < self._transport_playback_until
+
+    @property
+    def has_pending_transport_playback(self) -> bool:
+        """Return True while the transport may still be playing queued audio.
+
+        Applies to every transport: ACS/VoiceLive buffer audio server-side, and
+        the browser buffers PCM frames client-side via its WebAudio worklet. In
+        both cases the backend can finish *sending* frames well before playback
+        actually ends, so barge-in must remain armed for the buffered window.
+        """
+        now = time.perf_counter()
+        if self._is_playing or now < self._transport_playback_until:
+            return True
+
+        return (
+            self._last_transport_audio_sent_at > 0
+            and now - self._last_transport_audio_sent_at < _ACS_STOP_AUDIO_GRACE_SECONDS
+        )
 
     @property
     def _ws(self) -> WebSocket:
@@ -136,6 +183,17 @@ class TTSPlayback:
     def _cancel_event(self) -> asyncio.Event:
         """Get cancel event from context."""
         return self._context.cancel_event
+
+    async def _get_tts_client(self) -> Any:
+        """Return the session-owned TTS client, falling back to pool acquisition."""
+        synth = self._context.tts_client
+        if synth is not None:
+            return synth
+
+        session_key = self._context.call_connection_id or self._session_id
+        synth, _ = await self._app_state.tts_pool.acquire_for_session(session_key)
+        self._context.tts_client = synth
+        return synth
 
     def get_agent_voice(self) -> tuple[str, str | None, str | None]:
         """
@@ -164,16 +222,23 @@ class TTSPlayback:
                 )
                 return (voice.name, voice.style, voice.rate)
 
-        # Try session agent (Agent Builder override) - has priority over base agents
+        # Try session agent (Agent Builder override) - has priority over base agents.
+        # Look up by the active/start agent name first, then fall back to the
+        # session's default agent: an Agent Builder / Quick Tune edit is stored
+        # under the agent's *own* name, which may differ from app_state.start_agent
+        # (e.g. when a scenario is active). Without this fallback the override's
+        # voice silently never applies.
         start_agent_name = getattr(self._app_state, "start_agent", "Concierge")
         session_agent = get_session_agent(self._context.session_id, start_agent_name)
+        if session_agent is None:
+            session_agent = get_session_agent(self._context.session_id)
         if session_agent and hasattr(session_agent, "voice") and session_agent.voice:
             voice = session_agent.voice
             if voice.name:
                 logger.debug(
                     "[%s] Voice from session agent '%s': %s",
                     self._session_short,
-                    start_agent_name,
+                    getattr(session_agent, "name", start_agent_name),
                     voice.name,
                 )
                 return (voice.name, voice.style, voice.rate)
@@ -220,7 +285,11 @@ class TTSPlayback:
                     "[%s] Active agent set from session agents: %s (voice=%s)",
                     self._session_short,
                     agent_name,
-                    getattr(session_agent.voice, "name", "unknown") if session_agent.voice else "none",
+                    (
+                        getattr(session_agent.voice, "name", "unknown")
+                        if session_agent.voice
+                        else "none"
+                    ),
                 )
                 return
 
@@ -242,6 +311,81 @@ class TTSPlayback:
                 )
         else:
             self._context.current_agent = None
+
+    async def prepare_voice(
+        self,
+        *,
+        voice_name: str | None = None,
+        voice_style: str | None = None,
+        voice_rate: str | None = None,
+        sample_rate: int | None = None,
+        timeout_sec: float = 2.5,
+    ) -> bool:
+        """Prime the session TTS client for the next utterance's voice."""
+        synth = self._context.tts_client
+        if not synth or not getattr(synth, "is_ready", False):
+            logger.debug(
+                "[%s] TTS voice warmup skipped: synthesizer not ready", self._session_short
+            )
+            return False
+
+        if not hasattr(synth, "warm_connection"):
+            logger.debug(
+                "[%s] TTS voice warmup skipped: no warm_connection hook", self._session_short
+            )
+            return False
+
+        if not voice_name:
+            voice_name, voice_style, voice_rate = self.get_agent_voice()
+
+        resolved_sample_rate = sample_rate
+        if resolved_sample_rate is None:
+            resolved_sample_rate = (
+                SAMPLE_RATE_BROWSER if self._context.is_browser else SAMPLE_RATE_ACS
+            )
+
+        style = voice_style or "conversational"
+        rate = voice_rate or "medium"
+        loop = asyncio.get_running_loop()
+        executor = getattr(self._app_state, "speech_executor", None)
+        warm_func = partial(
+            synth.warm_connection,
+            voice=voice_name,
+            sample_rate=resolved_sample_rate,
+            style=style,
+            rate=rate,
+        )
+
+        start = time.perf_counter()
+        try:
+            result = await asyncio.wait_for(
+                loop.run_in_executor(executor, warm_func),
+                timeout=timeout_sec,
+            )
+        except asyncio.TimeoutError:
+            logger.debug(
+                "[%s] TTS voice warmup timed out | voice=%s sample_rate=%s timeout=%.1fs",
+                self._session_short,
+                voice_name,
+                resolved_sample_rate,
+                timeout_sec,
+            )
+            return False
+        except Exception as exc:
+            logger.debug("[%s] TTS voice warmup failed: %s", self._session_short, exc)
+            return False
+
+        logger.info(
+            "[%s] TTS voice warmup %s | voice=%s style=%s rate=%s sample_rate=%s elapsed_ms=%.1f",
+            self._session_short,
+            "ready" if result else "incomplete",
+            voice_name,
+            style,
+            rate,
+            resolved_sample_rate,
+            (time.perf_counter() - start) * 1000,
+        )
+        return bool(result)
 
     async def speak(
         self,
@@ -274,23 +418,57 @@ class TTSPlayback:
         """
         transport = self._context.transport
 
-        if transport.value == "browser":
-            return await self.play_to_browser(
-                text,
-                voice_name=voice_name,
-                voice_style=voice_style,
-                voice_rate=voice_rate,
-                on_first_audio=on_first_audio,
+        # Dedicated TTS span so synthesis/playback shows as its own line item on
+        # the turn timeline (otherwise this awaited work is an unexplained gap
+        # inside the LLM/orchestrator span). Tagged with first-audio + total.
+        with tracer.start_as_current_span(
+            "tts.speak",
+            kind=SpanKind.INTERNAL,
+            attributes={
+                "tts.transport": transport.value,
+                "tts.text_length": len(text or ""),
+                "tts.is_greeting": is_greeting,
+                "tts.voice_name": voice_name or "",
+            },
+        ) as tts_span:
+            tts_start = time.perf_counter()
+            first_audio_marked = False
+
+            def _on_first_audio_wrapper() -> None:
+                nonlocal first_audio_marked
+                if not first_audio_marked:
+                    first_audio_marked = True
+                    ttfa_ms = (time.perf_counter() - tts_start) * 1000
+                    tts_span.set_attribute("tts.ttfa_ms", round(ttfa_ms, 1))
+                    tts_span.add_event(
+                        "tts.first_audio", attributes={"tts.ttfa_ms": round(ttfa_ms, 1)}
+                    )
+                if on_first_audio:
+                    on_first_audio()
+
+            if transport.value == "browser":
+                result = await self.play_to_browser(
+                    text,
+                    voice_name=voice_name,
+                    voice_style=voice_style,
+                    voice_rate=voice_rate,
+                    on_first_audio=_on_first_audio_wrapper,
+                )
+            else:
+                # ACS and VoiceLive both use ACS format
+                result = await self.play_to_acs(
+                    text,
+                    voice_name=voice_name,
+                    voice_style=voice_style,
+                    voice_rate=voice_rate,
+                    on_first_audio=_on_first_audio_wrapper,
+                )
+
+            tts_span.set_attribute(
+                "tts.total_ms", round((time.perf_counter() - tts_start) * 1000, 1)
             )
-        else:
-            # ACS and VoiceLive both use ACS format
-            return await self.play_to_acs(
-                text,
-                voice_name=voice_name,
-                voice_style=voice_style,
-                voice_rate=voice_rate,
-                on_first_audio=on_first_audio,
-            )
+            tts_span.set_attribute("tts.completed", bool(result))
+            return result
 
     async def play_to_browser(
         self,
@@ -340,15 +518,15 @@ class TTSPlayback:
         pcm_bytes = None
         try:
             async with self._tts_lock:
+                # Barge-in owns the cancel event; only read it here so a fresh
+                # barge-in signal is not wiped before the handler resets it.
                 if self._cancel_event.is_set():
-                    self._cancel_event.clear()
                     return False
 
                 self._is_playing = True
                 synth = None
 
-                # Acquire TTS synthesizer from pool
-                synth, tier = await self._app_state.tts_pool.acquire_for_session(self._session_id)
+                synth = await self._get_tts_client()
 
                 # Validate synthesizer has valid config
                 if not synth or not getattr(synth, "is_ready", False):
@@ -358,14 +536,21 @@ class TTSPlayback:
                     )
                     return False
 
+                # Streaming path: synthesize and send interleaved (low TTFA).
+                # Held under lock for the full duration since synthesis and
+                # transmission are pipelined together.
+                if _STREAMING_ENABLED and hasattr(synth, "synthesize_to_pcm_stream"):
+                    return await self._stream_synth_to_browser(
+                        synth, text, voice_name, style, rate, on_first_audio, run_id
+                    )
+
                 # Synthesize audio (under lock)
                 pcm_bytes = await self._synthesize(
                     synth, text, voice_name, style, rate, SAMPLE_RATE_BROWSER
                 )
 
-            # Lock released — check cancel before streaming
+            # Lock released — check cancel before streaming (read-only).
             if self._cancel_event.is_set():
-                self._cancel_event.clear()
                 return False
 
             if not pcm_bytes:
@@ -437,15 +622,15 @@ class TTSPlayback:
         pcm_bytes = None
         try:
             async with self._tts_lock:
+                # Barge-in owns the cancel event; only read it here so a fresh
+                # barge-in signal is not wiped before the handler resets it.
                 if self._cancel_event.is_set():
-                    self._cancel_event.clear()
                     return False
 
                 self._is_playing = True
                 synth = None
 
-                # Acquire TTS synthesizer from pool
-                synth, tier = await self._app_state.tts_pool.acquire_for_session(self._session_id)
+                synth = await self._get_tts_client()
 
                 # Validate synthesizer has valid config
                 if not synth or not getattr(synth, "is_ready", False):
@@ -456,21 +641,41 @@ class TTSPlayback:
                     return False
 
                 # Synthesize audio (under lock)
-                logger.info("[%s] ACS TTS: Starting synthesis at %dHz", self._session_short, SAMPLE_RATE_ACS)
+                logger.info(
+                    "[%s] ACS TTS: Starting synthesis at %dHz", self._session_short, SAMPLE_RATE_ACS
+                )
+
+                # Streaming path: synthesize and send interleaved (low TTFA).
+                # Held under lock for the full duration since synthesis and
+                # transmission are pipelined together.
+                if _STREAMING_ENABLED and hasattr(synth, "synthesize_to_pcm_stream"):
+                    result = await self._stream_synth_to_acs(
+                        synth, text, voice_name, style, rate, blocking, on_first_audio, run_id
+                    )
+                    logger.info(
+                        "[%s] ACS TTS: Stream complete, result=%s", self._session_short, result
+                    )
+                    return result
+
                 pcm_bytes = await self._synthesize(
                     synth, text, voice_name, style, rate, SAMPLE_RATE_ACS
                 )
 
-            # Lock released — check cancel before streaming
+            # Lock released — check cancel before streaming (read-only).
             if self._cancel_event.is_set():
-                self._cancel_event.clear()
                 return False
 
             if not pcm_bytes:
-                logger.error("[%s] ACS TTS returned empty audio (synthesis failed)", self._session_short)
+                logger.error(
+                    "[%s] ACS TTS returned empty audio (synthesis failed)", self._session_short
+                )
                 return False
 
-            logger.info("[%s] ACS TTS: Synthesis OK, got %d bytes, starting stream", self._session_short, len(pcm_bytes))
+            logger.info(
+                "[%s] ACS TTS: Synthesis OK, got %d bytes, starting stream",
+                self._session_short,
+                len(pcm_bytes),
+            )
 
             # Stream to ACS (without lock)
             result = await self._stream_to_acs(pcm_bytes, blocking, on_first_audio, run_id)
@@ -524,17 +729,15 @@ class TTSPlayback:
         base_timeout = 10.0
         per_char_timeout = len(text) / 100.0  # ~1 second per 100 chars
         synthesis_timeout = min(base_timeout + per_char_timeout, 120.0)  # Cap at 2 minutes
-        
+
         try:
             if executor:
                 result = await asyncio.wait_for(
-                    loop.run_in_executor(executor, synth_func),
-                    timeout=synthesis_timeout
+                    loop.run_in_executor(executor, synth_func), timeout=synthesis_timeout
                 )
             else:
                 result = await asyncio.wait_for(
-                    loop.run_in_executor(None, synth_func),
-                    timeout=synthesis_timeout
+                    loop.run_in_executor(None, synth_func), timeout=synthesis_timeout
                 )
         except asyncio.TimeoutError:
             logger.error(
@@ -559,6 +762,265 @@ class TTSPlayback:
 
         return result
 
+    async def _iter_synth_chunks(
+        self,
+        synth: Any,
+        text: str,
+        voice: str,
+        style: str,
+        rate: str,
+        sample_rate: int,
+    ):
+        """
+        Async-iterate raw PCM chunks from the blocking streaming generator.
+
+        Runs ``synth.synthesize_to_pcm_stream`` (a synchronous generator that
+        blocks on Azure ``read_data``) inside the speech executor and bridges
+        its output to the event loop via a queue, yielding PCM byte chunks as
+        they are produced. Honors barge-in by stopping the producer when the
+        cancel event is set.
+        """
+        loop = asyncio.get_running_loop()
+        executor = getattr(self._app_state, "speech_executor", None)
+        queue: asyncio.Queue = asyncio.Queue()
+        sentinel = object()
+
+        def _producer() -> None:
+            try:
+                for chunk in synth.synthesize_to_pcm_stream(
+                    text=text,
+                    voice=voice,
+                    sample_rate=sample_rate,
+                    style=style,
+                    rate=rate,
+                ):
+                    if self._cancel_event.is_set():
+                        break
+                    loop.call_soon_threadsafe(queue.put_nowait, chunk)
+            except Exception as exc:  # surface to consumer
+                loop.call_soon_threadsafe(queue.put_nowait, exc)
+            finally:
+                loop.call_soon_threadsafe(queue.put_nowait, sentinel)
+
+        producer_future = loop.run_in_executor(executor, _producer)
+        try:
+            while True:
+                item = await queue.get()
+                if item is sentinel:
+                    break
+                if isinstance(item, Exception):
+                    raise item
+                yield item
+        finally:
+            with contextlib.suppress(Exception):
+                await producer_future
+
+    async def _stream_synth_to_browser(
+        self,
+        synth: Any,
+        text: str,
+        voice: str,
+        style: str,
+        rate: str,
+        on_first_audio: Callable[[], None] | None,
+        run_id: str,
+    ) -> bool:
+        """Synthesize and stream PCM to the browser WebSocket as it is produced."""
+        chunk_size = 4800  # 100ms at 48kHz mono 16-bit
+        buffer = bytearray()
+        first_sent = False
+        frame_index = 0
+        total_bytes = 0
+
+        logger.info("[%s] Browser TTS (streaming) START (run=%s)", self._session_short, run_id)
+
+        async def _send_frame(frame: bytes, is_final: bool) -> bool:
+            nonlocal first_sent, frame_index
+            if not _ws_is_connected(self._ws):
+                logger.warning(
+                    "[%s] Browser stream aborted: WebSocket disconnected", self._session_short
+                )
+                return False
+            await self._ws.send_json(
+                {
+                    "type": "audio_data",
+                    "data": base64.b64encode(frame).decode("utf-8"),
+                    "sample_rate": SAMPLE_RATE_BROWSER,
+                    "frame_index": frame_index,
+                    # total_frames is unknown while streaming; the frontend only
+                    # uses it for cosmetic logging, not playback control.
+                    "total_frames": 0,
+                    "is_final": is_final,
+                }
+            )
+            self._mark_browser_audio_queued(len(frame))
+            frame_index += 1
+            if not first_sent:
+                first_sent = True
+                if on_first_audio:
+                    with contextlib.suppress(Exception):
+                        on_first_audio()
+            await asyncio.sleep(0)
+            return True
+
+        try:
+            async for pcm in self._iter_synth_chunks(
+                synth, text, voice, style, rate, SAMPLE_RATE_BROWSER
+            ):
+                if self._cancel_event.is_set():
+                    logger.debug("[%s] Browser stream cancelled", self._session_short)
+                    return False
+                buffer.extend(pcm)
+                total_bytes += len(pcm)
+                while len(buffer) >= chunk_size:
+                    frame = bytes(buffer[:chunk_size])
+                    del buffer[:chunk_size]
+                    if not await _send_frame(frame, is_final=False):
+                        return False
+        except Exception as e:
+            logger.error("[%s] Browser streaming synthesis failed: %s", self._session_short, e)
+            return False
+
+        # Flush remaining tail as the final frame.
+        if buffer:
+            if not await _send_frame(bytes(buffer), is_final=True):
+                return False
+
+        if total_bytes:
+            add_speech_tts_metrics(
+                voice=voice,
+                audio_size_bytes=total_bytes,
+                text_length=len(text),
+                sample_rate=SAMPLE_RATE_BROWSER,
+            )
+
+        logger.info(
+            "[%s] Browser TTS (streaming) complete: %d bytes, %d frames (run=%s)",
+            self._session_short,
+            total_bytes,
+            frame_index,
+            run_id,
+        )
+        return total_bytes > 0
+
+    async def _stream_synth_to_acs(
+        self,
+        synth: Any,
+        text: str,
+        voice: str,
+        style: str,
+        rate: str,
+        blocking: bool,
+        on_first_audio: Callable[[], None] | None,
+        run_id: str,
+    ) -> bool:
+        """Synthesize and stream PCM to the ACS WebSocket as it is produced."""
+        chunk_size = 1280  # 40ms at 16kHz mono 16-bit
+        buffer = bytearray()
+        first_sent = False
+        chunks_sent = 0
+        total_bytes = 0
+
+        if self._ws is None:
+            logger.error("[%s] ACS stream ERROR: WebSocket is None!", self._session_short)
+            return False
+
+        logger.info(
+            "[%s] ACS stream (streaming) START (chunk_size=%d, blocking=%s) ws=%s",
+            self._session_short,
+            chunk_size,
+            blocking,
+            type(self._ws).__name__,
+        )
+
+        async def _send_frame(frame: bytes) -> bool:
+            nonlocal first_sent, chunks_sent
+            if not _ws_is_connected(self._ws):
+                logger.warning(
+                    "[%s] ACS stream aborted: WebSocket disconnected", self._session_short
+                )
+                return False
+            try:
+                sent = await self._send_acs_json(
+                    {
+                        "kind": "AudioData",
+                        "audioData": {
+                            "data": base64.b64encode(frame).decode("utf-8"),
+                            "timestamp": None,
+                            "participantRawID": None,
+                            "silent": False,
+                        },
+                    }
+                )
+            except Exception as e:
+                logger.error(
+                    "[%s] ACS stream ERROR sending chunk %d: %s",
+                    self._session_short,
+                    chunks_sent + 1,
+                    e,
+                )
+                return False
+            if not sent:
+                # Barge-in StopAudio is in effect; stop streaming immediately so
+                # no AudioData reaches ACS after the stop.
+                logger.debug(
+                    "[%s] ACS stream suppressed (barge-in StopAudio)", self._session_short
+                )
+                return False
+            self._mark_acs_audio_queued(len(frame))
+            chunks_sent += 1
+            if not first_sent:
+                first_sent = True
+                logger.info("[%s] ACS stream: First chunk sent successfully", self._session_short)
+                if on_first_audio:
+                    with contextlib.suppress(Exception):
+                        on_first_audio()
+            await asyncio.sleep(0.04 if blocking else 0)
+            return True
+
+        try:
+            async for pcm in self._iter_synth_chunks(
+                synth, text, voice, style, rate, SAMPLE_RATE_ACS
+            ):
+                if self._cancel_event.is_set():
+                    logger.debug("[%s] ACS stream cancelled", self._session_short)
+                    return False
+                buffer.extend(pcm)
+                total_bytes += len(pcm)
+                while len(buffer) >= chunk_size:
+                    if self._cancel_event.is_set():
+                        logger.debug("[%s] ACS stream cancelled", self._session_short)
+                        return False
+                    frame = bytes(buffer[:chunk_size])
+                    del buffer[:chunk_size]
+                    if not await _send_frame(frame):
+                        return False
+        except Exception as e:
+            logger.error("[%s] ACS streaming synthesis failed: %s", self._session_short, e)
+            return False
+
+        # Flush remaining tail (sent as-is, matching the blocking path).
+        if buffer:
+            if not await _send_frame(bytes(buffer)):
+                return False
+
+        if total_bytes:
+            add_speech_tts_metrics(
+                voice=voice,
+                audio_size_bytes=total_bytes,
+                text_length=len(text),
+                sample_rate=SAMPLE_RATE_ACS,
+            )
+
+        logger.info(
+            "[%s] ACS stream (streaming) COMPLETE: %d chunks sent, %d bytes total (run=%s)",
+            self._session_short,
+            chunks_sent,
+            total_bytes,
+            run_id,
+        )
+        return total_bytes > 0
+
     async def _stream_to_browser(
         self,
         pcm_bytes: bytes,
@@ -581,13 +1043,14 @@ class TTSPlayback:
 
         for i in range(0, len(pcm_bytes), chunk_size):
             if self._cancel_event.is_set():
-                self._cancel_event.clear()
                 logger.debug("[%s] Browser stream cancelled", self._session_short)
                 return False
 
             # Check WebSocket connection before sending
             if not _ws_is_connected(self._ws):
-                logger.warning("[%s] Browser stream aborted: WebSocket disconnected", self._session_short)
+                logger.warning(
+                    "[%s] Browser stream aborted: WebSocket disconnected", self._session_short
+                )
                 return False
 
             chunk = pcm_bytes[i : i + chunk_size]
@@ -605,6 +1068,7 @@ class TTSPlayback:
                     "is_final": is_final,
                 }
             )
+            self._mark_browser_audio_queued(len(chunk))
             chunks_sent += 1
 
             if not first_sent:
@@ -656,7 +1120,6 @@ class TTSPlayback:
 
         for i in range(0, len(pcm_bytes), chunk_size):
             if self._cancel_event.is_set():
-                self._cancel_event.clear()
                 logger.debug("[%s] ACS stream cancelled", self._session_short)
                 return False
 
@@ -665,7 +1128,9 @@ class TTSPlayback:
 
             # Check WebSocket connection before sending
             if not _ws_is_connected(self._ws):
-                logger.warning("[%s] ACS stream aborted: WebSocket disconnected", self._session_short)
+                logger.warning(
+                    "[%s] ACS stream aborted: WebSocket disconnected", self._session_short
+                )
                 return False
 
             message = {
@@ -679,20 +1144,29 @@ class TTSPlayback:
             }
 
             try:
-                await self._ws.send_json(message)
-                chunks_sent += 1
-
-                if chunks_sent == 1:
-                    logger.info("[%s] ACS stream: First chunk sent successfully", self._session_short)
+                sent = await self._send_acs_json(message)
             except Exception as e:
                 logger.error(
                     "[%s] ACS stream ERROR sending chunk %d/%d: %s",
                     self._session_short,
                     chunks_sent + 1,
                     total_chunks,
-                    e
+                    e,
                 )
                 return False
+            if not sent:
+                # Barge-in StopAudio is in effect; stop streaming immediately so
+                # no AudioData reaches ACS after the stop.
+                logger.debug(
+                    "[%s] ACS stream suppressed (barge-in StopAudio)", self._session_short
+                )
+                return False
+            self._mark_acs_audio_queued(len(chunk))
+            chunks_sent += 1
+            if chunks_sent == 1:
+                logger.info(
+                    "[%s] ACS stream: First chunk sent successfully", self._session_short
+                )
 
             if not first_sent:
                 first_sent = True
@@ -714,6 +1188,76 @@ class TTSPlayback:
             len(pcm_bytes),
             run_id,
         )
+        return True
+
+    async def _send_acs_json(
+        self, message: dict[str, Any], *, allow_during_cancel: bool = False
+    ) -> bool:
+        """Serialize ACS media websocket writes across audio and StopAudio control.
+
+        Returns True if the message was written. ``AudioData`` writes are
+        suppressed (return False) once a barge-in cancel is in effect, so no
+        audio is ever sent *after* a StopAudio control message. The transport
+        lock serializes the two: a StopAudio acquires the lock, and any audio
+        frame that acquires the lock afterwards observes the cancel flag and is
+        dropped. Control messages (StopAudio) pass ``allow_during_cancel=True``
+        to bypass the gate so the stop itself is never suppressed.
+        """
+        async with self._transport_send_lock:
+            if not allow_during_cancel and self._cancel_event.is_set():
+                return False
+            await self._ws.send_json(message)
+            return True
+
+    def _note_transport_audio(self, byte_count: int, sample_rate: int) -> None:
+        """Track how long the transport may keep playing already-sent audio."""
+        if byte_count <= 0:
+            return
+
+        frame_seconds = byte_count / (sample_rate * _PCM16_BYTES_PER_SAMPLE)
+        now = time.perf_counter()
+        self._last_transport_audio_sent_at = now
+        self._transport_playback_until = max(now, self._transport_playback_until) + frame_seconds
+
+    def _mark_acs_audio_queued(self, byte_count: int) -> None:
+        """Track how long ACS may continue playing already-queued audio."""
+        self._note_transport_audio(byte_count, SAMPLE_RATE_ACS)
+
+    def _mark_browser_audio_queued(self, byte_count: int) -> None:
+        """Track how long the browser may keep playing already-buffered audio."""
+        self._note_transport_audio(byte_count, SAMPLE_RATE_BROWSER)
+
+    def reset_transport_playback_tracking(self) -> None:
+        """Clear buffered-playback bookkeeping after a transport stop."""
+        self._is_playing = False
+        self._transport_playback_until = 0.0
+        self._last_transport_audio_sent_at = 0.0
+
+    async def stop_transport_playback(self, *, reason: str = "barge_in") -> bool:
+        """Actively stop ACS-side playback and clear any buffered media."""
+        self.cancel()
+        self.reset_transport_playback_tracking()
+
+        if not (self._context.is_acs or self._context.is_voicelive):
+            return False
+
+        if self._ws is None or not _ws_is_connected(self._ws):
+            logger.debug("[%s] ACS StopAudio skipped: websocket not connected", self._session_short)
+            return False
+
+        stop_message = {
+            "kind": "StopAudio",
+            "AudioData": None,
+            "StopAudio": {},
+        }
+        try:
+            # Bypass the AudioData cancel-gate: the stop itself must always go out.
+            await self._send_acs_json(stop_message, allow_during_cancel=True)
+        except Exception as exc:
+            logger.debug("[%s] Failed to send ACS StopAudio: %s", self._session_short, exc)
+            return False
+
+        logger.info("[%s] Sent ACS StopAudio | reason=%s", self._session_short, reason)
         return True
 
     def cancel(self) -> None:

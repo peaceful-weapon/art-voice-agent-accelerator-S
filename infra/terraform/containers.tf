@@ -88,7 +88,13 @@ resource "azurerm_container_app" "frontend" {
       template[0].container[0].image,
       ingress[0].cors,
       ingress[0].client_certificate_mode,
-      ingress[0].ip_security_restriction
+      ingress[0].ip_security_restriction,
+      # EasyAuth's FIC magic secret ("override-use-mi-fic-assertion-client-id")
+      # is added out-of-band by devops/scripts/azd/helpers/enable-easyauth.sh.
+      # Without ignoring it, every `azd provision` (terraform apply) treats it
+      # as drift and deletes it, leaving the authConfig pointing at a missing
+      # secret and breaking the login redirect.
+      secret
     ]
   }
 
@@ -288,6 +294,20 @@ resource "azapi_update_resource" "backend_sticky_sessions" {
         ingress = {
           stickySessions = {
             affinity = "sticky"
+          }
+          # azurerm_container_app has no cors_policy argument, so the ingress
+          # CORS policy is set via the Container Apps REST API. Container Apps
+          # ingress (Envoy) answers the CORS preflight (OPTIONS) at the edge
+          # using these values; without it, browser cross-origin calls from the
+          # frontend Container App fail their preflight with "No
+          # 'Access-Control-Allow-Origin' header is present".
+          corsPolicy = {
+            allowedOrigins   = ["https://${azurerm_container_app.frontend.ingress[0].fqdn}"]
+            allowedMethods   = ["GET", "POST", "PUT", "DELETE", "OPTIONS"]
+            allowedHeaders   = ["Content-Type", "Authorization", "X-Requested-With", "Accept", "Cache-Control"]
+            exposeHeaders    = ["Content-Length", "Content-Range"]
+            allowCredentials = true
+            maxAge           = 86400
           }
         }
       }

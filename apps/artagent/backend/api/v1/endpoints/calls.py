@@ -39,6 +39,8 @@ router = APIRouter()
 
 _BOOL_TRUE = {"true", "1", "yes", "on"}
 _BOOL_FALSE = {"false", "0", "no", "off"}
+_CALL_CONNECTION_ID_KEYS = ("callConnectionId", "call_connection_id", "callConnectionID")
+_CALL_CONNECTION_ID_NESTED_KEYS = ("data", "callConnectionProperties", "callConnection")
 
 
 def _coerce_optional_bool(value: Any) -> bool | None:
@@ -58,6 +60,31 @@ def _coerce_optional_bool(value: Any) -> bool | None:
             return True
         if value == 0:
             return False
+    return None
+
+
+def _extract_call_connection_id(payload: Any) -> str | None:
+    """Extract an ACS call connection ID from common callback payload shapes."""
+
+    if isinstance(payload, dict):
+        for key in _CALL_CONNECTION_ID_KEYS:
+            value = payload.get(key)
+            if value:
+                return str(value)
+
+        for key in _CALL_CONNECTION_ID_NESTED_KEYS:
+            value = _extract_call_connection_id(payload.get(key))
+            if value:
+                return value
+
+        return None
+
+    if isinstance(payload, list):
+        for item in payload:
+            value = _extract_call_connection_id(item)
+            if value:
+                return value
+
     return None
 
 
@@ -261,6 +288,20 @@ async def initiate_call(
                                 call_id, base_context
                             )
 
+                        if effective_stream_mode == StreamMode.VOICE_LIVE:
+                            from apps.artagent.backend.voice.voicelive.handler import (
+                                start_voicelive_call_warmup,
+                            )
+
+                            context = request.context or {}
+                            start_voicelive_call_warmup(
+                                http_request.app.state,
+                                call_connection_id=call_id,
+                                session_id=browser_session_id or call_id,
+                                scenario_name=context.get("scenario"),
+                                user_email=context.get("user_email"),
+                            )
+
                     except Exception as e:
                         logger.warning(f"Failed to persist call context for {call_id}: {e}")
 
@@ -321,7 +362,7 @@ async def initiate_call(
             op.set_error(str(e))
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail=f"Internal server error: {str(e)}",
+                detail="Internal server error",
             )
 
 
@@ -481,7 +522,7 @@ async def list_calls(
             op.set_error(str(e))
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail=f"Failed to list calls: {str(e)}",
+                detail="Failed to list calls",
             )
 
 
@@ -675,7 +716,7 @@ async def answer_inbound_call(
 
         except Exception as exc:
             op.set_error(str(exc))
-            return JSONResponse({"error": str(exc)}, status_code=500)
+            return JSONResponse({"error": "Internal server error"}, status_code=500)
 
 
 @router.post(
@@ -750,17 +791,7 @@ async def handle_acs_callbacks(
         logger.debug("📦 Callback payload: %s", events_data)
 
         # Extract call connection ID for tracing
-        call_connection_id = None
-        if isinstance(events_data, dict):
-            event_data = events_data.get("data", {})
-            if isinstance(event_data, dict):
-                call_connection_id = event_data.get("callConnectionId")
-        elif isinstance(events_data, list) and events_data:
-            first_event = events_data[0] if events_data else {}
-            if isinstance(first_event, dict):
-                event_data = first_event.get("data", {})
-                if isinstance(event_data, dict):
-                    call_connection_id = event_data.get("callConnectionId")
+        call_connection_id = _extract_call_connection_id(events_data)
 
         # Fallback to header
         if not call_connection_id:
@@ -823,4 +854,4 @@ async def handle_acs_callbacks(
 
     except Exception as exc:
         logger.error(f"Unexpected error processing ACS callbacks: {exc}")
-        return JSONResponse({"error": str(exc)}, status_code=500)
+        return JSONResponse({"error": "Internal server error"}, status_code=500)

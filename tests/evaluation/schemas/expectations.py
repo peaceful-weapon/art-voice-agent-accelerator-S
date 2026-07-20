@@ -129,6 +129,23 @@ class ScenarioExpectations(BaseModel):
         None,
         description="Maximum allowed E2E latency in milliseconds",
     )
+    max_tts_first_chunk_ms: Optional[int] = Field(
+        None,
+        description=(
+            "Maximum allowed time-to-first-audio-chunk in milliseconds. "
+            "Validates streaming TTS dispatch latency (lower = snappier "
+            "perceived response)."
+        ),
+    )
+    max_ttft_ms: Optional[int] = Field(
+        None,
+        description=(
+            "Maximum allowed LLM time-to-first-token in milliseconds. TTFT "
+            "(request -> first streamed token) is the core voice-responsiveness "
+            "KPI; unlike e2e it excludes tool-call and multi-iteration time. "
+            "This is the latency gate that actually populates in headless runs."
+        ),
+    )
 
 
 __all__ = [

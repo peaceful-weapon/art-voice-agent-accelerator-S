@@ -639,7 +639,7 @@ async def tools_list(request: Request) -> Response:
     Used by the backend for dynamic tool discovery.
     """
     tools_data = []
-    for name, tool in mcp._tool_manager._tools.items():
+    for name, tool in (await _list_registered_tools()).items():
         # Extract tool info from FastMCP's internal representation
         tools_data.append({
             "name": name,
@@ -707,13 +707,42 @@ async def tools_get_decline_codes_metadata(request: Request) -> Response:
 # ═══════════════════════════════════════════════════════════════════════════════
 
 
+async def _list_registered_tools() -> dict[str, Any]:
+    """Return the registered tools keyed by name, across FastMCP versions.
+
+    FastMCP 3.x exposes the public async ``list_tools()`` returning a
+    ``Sequence[Tool]``; FastMCP 2.x exposed ``get_tools()`` returning a
+    ``{name: Tool}`` mapping. Older releases stored tools on the private
+    ``_tool_manager._tools`` mapping. Prefer the newest public API and degrade
+    gracefully so ``/health``, ``/ready`` and ``/tools/list`` keep reporting the
+    real tool set.
+    """
+    # FastMCP 3.x: list_tools() -> Sequence[Tool]
+    list_tools = getattr(mcp, "list_tools", None)
+    if list_tools is not None:
+        try:
+            tools = await list_tools(run_middleware=False)
+        except TypeError:
+            tools = await list_tools()
+        return {tool.name: tool for tool in tools}
+    # FastMCP 2.x: get_tools() -> {name: Tool}
+    get_tools = getattr(mcp, "get_tools", None)
+    if get_tools is not None:
+        return dict(await get_tools())
+    # Legacy private fallback for very old releases.
+    tool_manager = getattr(mcp, "_tool_manager", None)
+    if tool_manager is not None:
+        return dict(getattr(tool_manager, "_tools", {}))
+    return {}
+
+
 @mcp.custom_route("/health", methods=["GET"])
 async def health_check(request: Request) -> Response:
     """Health check endpoint for Container Apps probes.
     
     Returns status, tools_count, and tool_names for MCP startup validation.
     """
-    tools = mcp._tool_manager._tools
+    tools = await _list_registered_tools()
     tool_names = list(tools.keys())
     
     return JSONResponse({
@@ -726,7 +755,7 @@ async def health_check(request: Request) -> Response:
 @mcp.custom_route("/ready", methods=["GET"])
 async def ready_check(request: Request) -> Response:
     """Readiness check endpoint for Container Apps probes."""
-    tools = mcp._tool_manager._tools
+    tools = await _list_registered_tools()
     return JSONResponse({
         "status": "ready",
         "tools_count": len(tools),

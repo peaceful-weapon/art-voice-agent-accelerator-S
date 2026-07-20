@@ -23,6 +23,7 @@ from apps.artagent.backend.voice import (
     VoiceHandlerConfig,
     VoiceLiveSDKHandler,
 )
+from apps.artagent.backend.voice.voicelive.handler import consume_voicelive_call_warmup
 from config import ACS_STREAMING_MODE
 from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.websockets import WebSocketState
@@ -80,6 +81,17 @@ async def _resolve_session_id(
                         return value.decode() if isinstance(value, bytes) else str(value)
                 except Exception:
                     pass
+
+        conn_manager = getattr(app_state, "conn_manager", None)
+        if conn_manager and hasattr(conn_manager, "get_call_context"):
+            try:
+                context = await conn_manager.get_call_context(call_connection_id)
+                if context:
+                    session_id = context.get("browser_session_id") or context.get("session_id")
+                    if session_id:
+                        return session_id
+            except Exception:
+                pass
 
     return f"media_{call_connection_id}" if call_connection_id else f"media_{uuid.uuid4().hex[:8]}"
 
@@ -145,8 +157,12 @@ async def acs_media_stream(websocket: WebSocket) -> None:
     # Extract call_connection_id from query params or headers early
     query_params = dict(websocket.query_params)
     headers_dict = dict(websocket.headers)
-    call_connection_id = query_params.get("call_connection_id") or headers_dict.get(
-        "x-ms-call-connection-id"
+    call_connection_id = (
+        query_params.get("call_connection_id")
+        or query_params.get("callConnectionId")
+        or query_params.get("callConnectionID")
+        or headers_dict.get("x-ms-call-connection-id")
+        or headers_dict.get("x-ms-callconnectionid")
     )
 
     # Resolve session ID early for context
@@ -264,6 +280,11 @@ async def _create_media_handler(
         )
         return await VoiceHandler.create(config, websocket.app.state)
     elif stream_mode == StreamMode.VOICE_LIVE:
+        prepared_connection = await consume_voicelive_call_warmup(
+            websocket.app.state,
+            call_connection_id=call_connection_id,
+        )
+
         # Initialize MemoManager with session context for VoiceLive
         # This ensures greeting can access caller_name, session_profile, etc.
         redis_mgr = getattr(websocket.app.state, "redis", None)
@@ -292,6 +313,7 @@ async def _create_media_handler(
             websocket=websocket,
             session_id=session_id,
             call_connection_id=call_connection_id,
+            prepared_connection=prepared_connection,
         )
     else:
         await websocket.close(code=1000, reason="Invalid streaming mode")

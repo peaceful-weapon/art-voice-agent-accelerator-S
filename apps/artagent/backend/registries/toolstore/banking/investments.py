@@ -14,6 +14,7 @@ from typing import Any, Dict, List, Optional, TypedDict
 
 from apps.artagent.backend.registries.toolstore.registry import register_tool
 from utils.ml_logging import get_logger
+from utils.pii_filter import mask_pii
 
 # Import centralized constants (local import)
 from .constants import (
@@ -209,8 +210,8 @@ async def get_account_routing_info(args: GetAccountRoutingInfoArgs) -> Dict[str,
         acct_id = bank_profile.get("primaryCheckingAccountId", "unknown")
         
         logger.info(
-            "✅ Account info retrieved | client=%s acct=****%s routing=%s",
-            client_id, acct_last4, routing
+            "✅ Account info retrieved | client=%s",
+            mask_pii(client_id, prefix="client")
         )
         
         return _json(
@@ -366,8 +367,8 @@ async def get_rollover_options(args: GetRolloverOptionsArgs) -> Dict[str, Any]:
             return _json(False, "client_id is required.")
         
         logger.info(
-            "📊 Presenting rollover options | client=%s prev_employer=%s",
-            client_id, previous_employer or "unspecified"
+            "📊 Presenting rollover options | client=%s",
+            mask_pii(client_id, prefix="client")
         )
         
         # First check if session profile was injected by orchestrator
@@ -913,8 +914,8 @@ async def schedule_advisor_consultation(args: ScheduleAdvisorConsultationArgs) -
             ])
         
         logger.info(
-            "📅 Advisor consultation scheduled | client=%s topic=%s advisor=%s urgency=%s appt=%s",
-            client_id, topic, advisor_type, urgency, appointment_id
+            "📅 Advisor consultation scheduled | client=%s advisor=%s urgency=%s appt=%s",
+            mask_pii(client_id, prefix="client"), advisor_type, urgency, appointment_id
         )
         
         return _json(

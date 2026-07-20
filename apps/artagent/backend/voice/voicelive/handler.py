@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import json
+import os
 import time
 import uuid
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
 from typing import Any, Literal
 
 import numpy as np
@@ -64,11 +67,12 @@ from azure.ai.voicelive.models import (
     UserMessageItem,
 )
 from azure.core.credentials import AzureKeyCredential, TokenCredential
-from azure.identity.aio import DefaultAzureCredential
+from azure.identity.aio import DefaultAzureCredential, ManagedIdentityCredential
+from utils.azure_auth import _is_local_dev, _using_managed_identity
 
 # Module-level cached credential to avoid re-probing the credential chain per session.
-# DefaultAzureCredential is thread-safe and reusable across connections.
-_CACHED_CREDENTIAL: DefaultAzureCredential | None = None
+# Azure Identity credentials are reusable across connections.
+_CACHED_CREDENTIAL: Any | None = None
 _CREDENTIAL_LOCK = asyncio.Lock()
 from fastapi import WebSocket
 from fastapi.websockets import WebSocketState
@@ -96,6 +100,34 @@ logger = get_logger("voicelive.handler")
 tracer = trace.get_tracer(__name__)
 
 _DTMF_FLUSH_DELAY_SECONDS = 1.5
+_VOICELIVE_WARMUP_WAIT_SECONDS = 0.75
+
+
+@dataclass
+class VoiceLivePreparedConnection:
+    """Prepared VoiceLive connection that can be adopted by a real media handler."""
+
+    connection: Any
+    connection_cm: Any
+    credential: AzureKeyCredential | TokenCredential
+    settings: Any
+    model: str
+    byom_query: dict[str, str] | None = None
+    session_prepared: bool = False
+    created_at: float = field(default_factory=time.perf_counter)
+    claimed: bool = False
+
+    def matches(self, model: str, byom_query: dict[str, str] | None) -> bool:
+        return self.model == model and (self.byom_query or None) == (byom_query or None)
+
+    def claim(self) -> None:
+        self.claimed = True
+
+    async def close(self) -> None:
+        if self.claimed:
+            return
+        with contextlib.suppress(Exception):
+            await self.connection_cm.__aexit__(None, None, None)
 
 def _resolve_agent_label(agent_name: str | None) -> str | None:
     """Return the agent name as the label (agents define their own display names)."""
@@ -746,6 +778,7 @@ class VoiceLiveSDKHandler:
         call_connection_id: str | None = None,
         transport: VoiceLiveTransport = "acs",
         user_email: str | None = None,
+        prepared_connection: VoiceLivePreparedConnection | None = None,
     ) -> None:
         self.websocket = websocket
         self.session_id = session_id
@@ -766,7 +799,11 @@ class VoiceLiveSDKHandler:
         self._credential: AzureKeyCredential | TokenCredential | None = None
         self._connection = None
         self._connection_cm = None
+        self._prepared_connection = prepared_connection
         self._orchestrator: LiveOrchestrator | None = None
+        # Generative model actually bound to the VoiceLive connection (resolved from the
+        # start agent's voicelive_model at connect time; falls back to the global setting).
+        self._active_model_name: str | None = None
         self._event_task: asyncio.Task | None = None
         self._running = False
         self._shutdown = asyncio.Event()
@@ -775,6 +812,9 @@ class VoiceLiveSDKHandler:
         self._stop_audio_pending = False
         self._response_audio_frames: dict[str, int] = {}
         self._fallback_audio_frame_index = 0
+        # Responses cancelled by barge-in: their trailing audio deltas are
+        # dropped so no AudioData reaches the transport after a StopAudio.
+        self._cancelled_response_ids: set[str] = set()
         # DTMFProcessor handles tone buffering, timing, and callbacks
         self._dtmf_processor = DTMFProcessor(
             session_id=session_id,
@@ -922,8 +962,17 @@ class VoiceLiveSDKHandler:
                 # These are independent and can run concurrently to cut startup time.
                 # ─────────────────────────────────────────────────────────────
 
-                async def _connect_voicelive():
-                    """Establish VoiceLive WebSocket connection."""
+                async def _connect_voicelive(connection_model: str, byom_query: dict[str, str] | None = None):
+                    """Establish VoiceLive WebSocket connection.
+
+                    NOTE: The VoiceLive SDK fixes the generative model at connect() time;
+                    it cannot be changed later via session.update(). The model must therefore
+                    be resolved from the start agent BEFORE connecting (see resolution below).
+
+                    ``byom_query`` carries the BYOM (Bring Your Own Model) connect-time
+                    params (``profile`` and optional ``foundry-resource-override``) when
+                    the start agent opts into BYOM; None preserves managed VoiceLive.
+                    """
                     t0 = time.perf_counter()
                     with tracer.start_as_current_span(
                         "voicelive.connect",
@@ -934,11 +983,16 @@ class VoiceLiveSDKHandler:
                         self._connection_cm = connect(
                             endpoint=self._settings.azure_voicelive_endpoint,
                             credential=self._credential,
-                            model=self._settings.azure_voicelive_model,
+                            model=connection_model,
                             connection_options=connection_options,
+                            **({"query": byom_query} if byom_query else {}),
                         )
                         self._connection = await self._connection_cm.__aenter__()
-                        conn_span.set_attribute("voicelive.model", self._settings.azure_voicelive_model)
+                        conn_span.set_attribute("voicelive.model", connection_model)
+                        if byom_query:
+                            conn_span.set_attribute(
+                                "voicelive.byom_profile", byom_query.get("profile", "")
+                            )
                     elapsed = (time.perf_counter() - t0) * 1000
                     logger.info(
                         "[VoiceLive Startup] connect_ms=%.1f | session=%s",
@@ -1052,12 +1106,102 @@ class VoiceLiveSDKHandler:
                     )
                     return agents, orchestrator_config, session_agent, effective_start_agent, user_profile, agent_source, app_state
 
-                # Run WebSocket connect and agent resolution in parallel
-                _connect_task = asyncio.create_task(_connect_voicelive())
-                _resolve_task = asyncio.create_task(_resolve_agents_and_scenario())
-                await asyncio.gather(_connect_task, _resolve_task)
+                # Resolve agents/scenario FIRST so we know which generative model the
+                # start agent requires. The VoiceLive SDK binds the model at connect()
+                # time and it cannot be changed afterwards, so per-agent voicelive_model
+                # overrides must be applied here — before the WebSocket is established.
+                (
+                    agents,
+                    orchestrator_config,
+                    session_agent,
+                    effective_start_agent,
+                    user_profile,
+                    agent_source,
+                    app_state,
+                ) = await _resolve_agents_and_scenario()
 
-                agents, orchestrator_config, session_agent, effective_start_agent, user_profile, agent_source, app_state = _resolve_task.result()
+                # Derive the connection model from the start agent's voicelive_model,
+                # falling back to the global setting when the agent has no override.
+                connection_model = self._settings.azure_voicelive_model
+                start_agent_obj = agents.get(effective_start_agent) if agents else None
+                if start_agent_obj is not None:
+                    try:
+                        vl_model = start_agent_obj.get_model_for_mode("voicelive")
+                        if vl_model and getattr(vl_model, "deployment_id", None):
+                            connection_model = vl_model.deployment_id
+                    except Exception as model_err:  # pragma: no cover - defensive
+                        logger.warning(
+                            "[VoiceLive Startup] Failed to resolve per-agent model for %s, "
+                            "falling back to settings model %s | err=%s",
+                            effective_start_agent,
+                            self._settings.azure_voicelive_model,
+                            model_err,
+                        )
+                self._active_model_name = connection_model
+                if connection_model != self._settings.azure_voicelive_model:
+                    logger.info(
+                        "[VoiceLive Startup] Using per-agent model override | agent=%s model=%s "
+                        "(settings default=%s) session=%s",
+                        effective_start_agent,
+                        connection_model,
+                        self._settings.azure_voicelive_model,
+                        self.session_id,
+                    )
+
+                # Resolve per-agent BYOM (Bring Your Own Model) config from the start
+                # agent. Like the model, BYOM is bound at connect() time (it's a
+                # WebSocket query param), so it must come from the START agent. None =
+                # managed VoiceLive (no profile param sent).
+                byom_query: dict[str, str] | None = None
+                if start_agent_obj is not None:
+                    try:
+                        byom_query = start_agent_obj.get_byom_query()
+                    except Exception as byom_err:  # pragma: no cover - defensive
+                        logger.warning(
+                            "[VoiceLive Startup] Failed to resolve BYOM config for %s | err=%s",
+                            effective_start_agent, byom_err,
+                        )
+                if byom_query:
+                    logger.info(
+                        "[VoiceLive Startup] BYOM enabled | agent=%s profile=%s%s session=%s",
+                        effective_start_agent,
+                        byom_query.get("profile"),
+                        (
+                            f" foundry_override={byom_query['foundry-resource-override']}"
+                            if "foundry-resource-override" in byom_query
+                            else ""
+                        ),
+                        self.session_id,
+                    )
+
+                # Establish the WebSocket connection with the resolved model.
+                prepared = self._prepared_connection
+                self._prepared_connection = None
+                if prepared and prepared.matches(connection_model, byom_query):
+                    prepared.claim()
+                    self._settings = prepared.settings
+                    self._credential = prepared.credential
+                    self._connection_cm = prepared.connection_cm
+                    self._connection = prepared.connection
+                    logger.info(
+                        "[VoiceLive Startup] adopted_warm_connection=true | session=%s call=%s age_ms=%.1f session_prepared=%s",
+                        self.session_id,
+                        self.call_connection_id,
+                        (time.perf_counter() - prepared.created_at) * 1000,
+                        prepared.session_prepared,
+                    )
+                else:
+                    if prepared:
+                        logger.info(
+                            "[VoiceLive Startup] warm_connection_mismatch | session=%s call=%s warm_model=%s target_model=%s",
+                            self.session_id,
+                            self.call_connection_id,
+                            prepared.model,
+                            connection_model,
+                        )
+                        await prepared.close()
+                    await _connect_voicelive(connection_model, byom_query)
+
 
                 # Set span attributes from resolved values
                 span.set_attribute("voicelive.agent_source", agent_source)
@@ -1097,7 +1241,7 @@ class VoiceLiveSDKHandler:
                     messenger=self._messenger,
                     call_connection_id=self.call_connection_id,
                     transport=self._transport,
-                    model_name=self._settings.azure_voicelive_model,
+                    model_name=connection_model,
                     memo_manager=memo_manager,
                 )
                 span.set_attribute("voicelive.start_agent", effective_start_agent)
@@ -1196,6 +1340,9 @@ class VoiceLiveSDKHandler:
     async def stop(self) -> None:
         """Stop event processing and release VoiceLive resources."""
         if not self._running:
+            if self._prepared_connection:
+                await self._prepared_connection.close()
+                self._prepared_connection = None
             return
 
         with tracer.start_as_current_span(
@@ -1475,6 +1622,19 @@ class VoiceLiveSDKHandler:
             response_id = getattr(event, "response_id", None)
             delta_bytes = getattr(event, "delta", None)
 
+            # Drop trailing audio from a response cancelled by barge-in so no
+            # AudioData is relayed after the StopAudio. The first delta of a
+            # fresh response clears the now-stale cancellation set.
+            if response_id and response_id in self._cancelled_response_ids:
+                logger.debug(
+                    "[VoiceLive] Dropping audio from cancelled response | session=%s response=%s",
+                    self.session_id,
+                    response_id,
+                )
+                return
+            if response_id and self._cancelled_response_ids:
+                self._cancelled_response_ids.clear()
+
             # Track TTS TTFB (Time To First Byte) - first audio delta for this turn
             if self._turn_start_time and self._tts_first_audio_time is None:
                 self._tts_first_audio_time = time.perf_counter()
@@ -1497,7 +1657,7 @@ class VoiceLiveSDKHandler:
                     agent_name=self._messenger._active_agent_name or "unknown",
                 )
 
-                logger.info(
+                logger.debug(
                     "[VoiceLive] TTS TTFB | session=%s turn=%d ttfb_ms=%.2f ref=%s",
                     self.session_id,
                     self._turn_number,
@@ -1530,6 +1690,7 @@ class VoiceLiveSDKHandler:
                 ):
                     await self._send_stop_audio()
                 self._active_response_ids.discard(response_id)
+                self._cancelled_response_ids.discard(response_id)
                 self._mark_audio_playback(False)
             else:
                 logger.debug(
@@ -1547,6 +1708,13 @@ class VoiceLiveSDKHandler:
 
             # Finalize previous turn if still active
             await self._finalize_turn_metrics()
+
+            # Capture in-flight responses so their trailing audio deltas are
+            # dropped — no AudioData may reach the transport after the StopAudio
+            # dispatched below.
+            if self._current_response_id:
+                self._cancelled_response_ids.add(self._current_response_id)
+            self._cancelled_response_ids |= self._active_response_ids
 
             # Start new turn tracking
             self._turn_number += 1
@@ -1634,6 +1802,13 @@ class VoiceLiveSDKHandler:
                 self.session_id,
                 getattr(event, "response_id", "unknown"),
             )
+            # Agent finished speaking -> finalize and close voice.turn.N.total now so
+            # the turn span is tightly scoped (user speech -> response audio done) and
+            # reads sequentially, instead of lingering until the next utterance.
+            # _finalize_turn_metrics is idempotent (it resets _turn_start_time), so the
+            # safety-net finalize at the next user-speech-start becomes a no-op. Tool-only
+            # responses emit no audio, so this does not fire mid-turn for tool calls.
+            await self._finalize_turn_metrics()
             response_id = getattr(event, "response_id", None)
             if response_id:
                 self._active_response_ids.discard(response_id)
@@ -1773,6 +1948,22 @@ class VoiceLiveSDKHandler:
         message = getattr(error_obj, "message", "Unknown VoiceLive error")
         details = getattr(error_obj, "details", None)
 
+        # Benign cancel-race errors: a barge-in / response.cancel arrives just
+        # after the response already finished, so VoiceLive reports there is no
+        # active response to cancel. This is NOT a real failure — do not stop
+        # audio or surface an error to the UI, or the next turn gets cut off.
+        BENIGN_ERROR_CODES = {
+            "response_cancel_not_active",
+            "response_cancel_no_active_response",
+        }
+        if code in BENIGN_ERROR_CODES:
+            logger.info(
+                "[VoiceLiveSDK] Ignoring benign cancel-race error | session=%s code=%s",
+                self.session_id,
+                code,
+            )
+            return
+
         logger.error(
             "[VoiceLiveSDK] Server error received | session=%s call=%s code=%s message=%s",
             self.session_id,
@@ -1906,41 +2097,20 @@ class VoiceLiveSDKHandler:
         type_value = getattr(event, "type", "unknown")
         type_str = type_value.value if isinstance(type_value, ServerEventType) else str(type_value)
 
-        # Skip creating spans for high-frequency noisy events
-        # These would create thousands of spans per conversation and make traces unusable
+        # Skip creating telemetry for high-frequency noisy events.
         if type_str in self._NOISY_EVENT_TYPES:
             return
 
+        # Lifecycle events are already recorded as span events on the event-loop
+        # span via loop_span.add_event("voicelive.event_received", ...). We do NOT
+        # create a standalone 0-duration span per event here: that previously
+        # flooded the dependencies table with ~80 empty "voicelive.event.<type>"
+        # spans per call and made the end-to-end transaction view unusable.
         logger.debug(
             "[VoiceLiveSDK] Event received | session=%s type=%s",
             self.session_id,
             type_str,
         )
-
-        attributes = {
-            "voicelive.event.type": type_str,
-            "voicelive.session_id": self.session_id,
-            "call.connection.id": self.call_connection_id,
-        }
-        if hasattr(event, "transcript") and event.transcript:
-            transcript = event.transcript
-            attributes["voicelive.transcript.length"] = len(transcript)
-        if hasattr(event, "delta") and event.delta:
-            delta = event.delta
-            attributes["voicelive.delta.size"] = (
-                len(delta) if isinstance(delta, (bytes, str)) else 0
-            )
-
-        # Create span with descriptive name: voicelive.event.<event_type>
-        # e.g., voicelive.event.session.created, voicelive.event.response.done
-        span_name = f"voicelive.event.{type_str}" if type_str != "unknown" else "voicelive.event"
-
-        with tracer.start_as_current_span(
-            span_name,
-            kind=SpanKind.INTERNAL,
-            attributes=attributes,
-        ):
-            pass
 
     async def _commit_input_buffer(self) -> None:
         if not self._connection:
@@ -2156,8 +2326,42 @@ class VoiceLiveSDKHandler:
             async with _CREDENTIAL_LOCK:
                 # Double-check after acquiring lock
                 if _CACHED_CREDENTIAL is None:
-                    _CACHED_CREDENTIAL = DefaultAzureCredential()
-                    logger.info("Created shared DefaultAzureCredential (cached for process lifetime)")
+                    if _using_managed_identity():
+                        client_id = getattr(settings, "azure_client_id", None) or os.getenv(
+                            "AZURE_CLIENT_ID"
+                        )
+                        _CACHED_CREDENTIAL = ManagedIdentityCredential(client_id=client_id)
+                        logger.info(
+                            "Created shared ManagedIdentityCredential for VoiceLive (cached for process lifetime)"
+                        )
+                    elif _is_local_dev():
+                        _CACHED_CREDENTIAL = DefaultAzureCredential(
+                            exclude_environment_credential=False,
+                            exclude_managed_identity_credential=True,
+                            exclude_workload_identity_credential=True,
+                            exclude_shared_token_cache_credential=True,
+                            exclude_visual_studio_code_credential=True,
+                            exclude_cli_credential=False,
+                            exclude_powershell_credential=True,
+                            exclude_interactive_browser_credential=True,
+                        )
+                        logger.info(
+                            "Created shared local DefaultAzureCredential for VoiceLive without managed identity probing"
+                        )
+                    else:
+                        _CACHED_CREDENTIAL = DefaultAzureCredential(
+                            exclude_environment_credential=False,
+                            exclude_managed_identity_credential=False,
+                            exclude_workload_identity_credential=True,
+                            exclude_shared_token_cache_credential=True,
+                            exclude_visual_studio_code_credential=True,
+                            exclude_cli_credential=True,
+                            exclude_powershell_credential=True,
+                            exclude_interactive_browser_credential=True,
+                        )
+                        logger.info(
+                            "Created shared production DefaultAzureCredential for VoiceLive"
+                        )
         return _CACHED_CREDENTIAL
 
     # =========================================================================
@@ -2168,7 +2372,10 @@ class VoiceLiveSDKHandler:
         """Record LLM first token timing (TTFT) for the current turn."""
         if self._turn_start_time and self._llm_first_token_time is None:
             self._llm_first_token_time = time.perf_counter()
-            ttft_ms = (self._llm_first_token_time - self._turn_start_time) * 1000
+            # Measure from VAD end (user finished speaking) so TTFT is directly
+            # comparable to STT/TTS latencies (all referenced to vad_end).
+            start_ref = self._vad_end_time or self._turn_start_time
+            ttft_ms = (self._llm_first_token_time - start_ref) * 1000
 
             # Record OTel metric for App Insights Performance view
             record_llm_ttft(
@@ -2181,11 +2388,12 @@ class VoiceLiveSDKHandler:
             if self._active_turn_span:
                 self._active_turn_span.record_llm_first_token()
 
-            logger.info(
-                "[VoiceLive] LLM TTFT | session=%s turn=%d ttft_ms=%.2f",
+            logger.debug(
+                "[VoiceLive] LLM TTFT | session=%s turn=%d ttft_ms=%.2f ref=%s",
                 self.session_id,
                 self._turn_number,
                 ttft_ms,
+                "vad_end" if self._vad_end_time else "turn_start",
             )
 
     async def _finalize_turn_metrics(self) -> None:
@@ -2207,11 +2415,10 @@ class VoiceLiveSDKHandler:
         if self._transcript_final_time and self._vad_end_time:
             stt_latency_ms = (self._transcript_final_time - self._vad_end_time) * 1000
 
-        if self._llm_first_token_time and self._transcript_final_time:
-            # Processing time: Transcript Final -> LLM First Token
-            llm_ttft_ms = (self._llm_first_token_time - self._transcript_final_time) * 1000
-        elif self._llm_first_token_time and latency_base:
-            # Fallback: VAD End -> LLM First Token
+        if self._llm_first_token_time and latency_base:
+            # E2E processing time: VAD End (user finished) -> LLM First Token,
+            # using the same vad_end reference as STT/TTS so the summary numbers
+            # are apples-to-apples and the histograms line up.
             llm_ttft_ms = (self._llm_first_token_time - latency_base) * 1000
 
         if self._tts_first_audio_time and latency_base:
@@ -2237,18 +2444,39 @@ class VoiceLiveSDKHandler:
             agent_name=self._messenger._active_agent_name or "unknown",
         )
 
+        # TTS synthesis delta: first LLM token -> first audio byte (render +
+        # delivery). Both legs are VAD-end anchored, so the difference isolates
+        # the synthesis portion of TTFB.
+        synth_ms = (
+            tts_ttfb_ms - llm_ttft_ms
+            if tts_ttfb_ms is not None and llm_ttft_ms is not None
+            else None
+        )
+
+        # Stamp the structured per-turn latency profile (stt / ttft / ttfb /
+        # synth / wall) on the voice.turn.N.total span through the shared helper so
+        # VoiceLive and Cascade surface identical attributes in App Insights.
         if self._active_turn_span:
-            self._active_turn_span.add_metadata(
-                "latency.reference", "vad_end" if self._vad_end_time else "turn_start"
+            self._active_turn_span.record_turn_kpis(
+                ttft_ms=llm_ttft_ms,
+                ttfb_ms=tts_ttfb_ms,
+                synth_ms=synth_ms,
+                stt_ms=stt_latency_ms,
+                turn_wall_ms=total_turn_duration_ms,
+                agent_name=self._messenger._active_agent_name or "unknown",
+                latency_anchor="vad_end" if self._vad_end_time else "turn_start",
             )
 
         logger.info(
-            "[VoiceLive] Turn %d metrics | E2E: %s | STT: %s | LLM: %s | Duration: %.2f",
+            "[VoiceLive] Turn %d complete | agent=%s | ttft=%s ttfb=%s synth=%s "
+            "| turn_wall=%.0fms | session=%s",
             self._turn_number,
-            f"{tts_ttfb_ms:.0f}ms" if tts_ttfb_ms else "N/A",
-            f"{stt_latency_ms:.0f}ms" if stt_latency_ms else "N/A",
-            f"{llm_ttft_ms:.0f}ms" if llm_ttft_ms else "N/A",
+            self._messenger._active_agent_name or "unknown",
+            f"{llm_ttft_ms:.0f}ms" if llm_ttft_ms is not None else "N/A",
+            f"{tts_ttfb_ms:.0f}ms" if tts_ttfb_ms is not None else "N/A",
+            f"{synth_ms:.0f}ms" if synth_ms is not None else "N/A",
             total_turn_duration_ms,
+            self.session_id,
         )
 
         # Send turn metrics to frontend via WebSocket
@@ -2286,4 +2514,239 @@ class VoiceLiveSDKHandler:
         self._current_response_id = None
 
 
-__all__ = ["VoiceLiveSDKHandler"]
+def _voicelive_warmup_registry(app_state: Any) -> tuple[dict[str, asyncio.Task], asyncio.Lock]:
+    registry = getattr(app_state, "voicelive_warmups", None)
+    if registry is None:
+        registry = {}
+        setattr(app_state, "voicelive_warmups", registry)
+
+    lock = getattr(app_state, "voicelive_warmups_lock", None)
+    if lock is None:
+        lock = asyncio.Lock()
+        setattr(app_state, "voicelive_warmups_lock", lock)
+
+    return registry, lock
+
+
+def start_voicelive_call_warmup(
+    app_state: Any,
+    *,
+    call_connection_id: str | None,
+    session_id: str | None,
+    scenario_name: str | None = None,
+    user_email: str | None = None,
+) -> None:
+    """Start best-effort VoiceLive connection warmup for a pending ACS call."""
+    if not app_state or not call_connection_id or not session_id:
+        return
+
+    registry, _ = _voicelive_warmup_registry(app_state)
+    existing = registry.get(call_connection_id)
+    if existing and not existing.done():
+        return
+
+    task = asyncio.create_task(
+        _prepare_voicelive_call_warmup(
+            app_state=app_state,
+            call_connection_id=call_connection_id,
+            session_id=session_id,
+            scenario_name=scenario_name,
+            user_email=user_email,
+        ),
+        name=f"voicelive-warmup-{call_connection_id[-8:]}",
+    )
+    registry[call_connection_id] = task
+
+    def _consume_result(done: asyncio.Task) -> None:
+        try:
+            done.result()
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            logger.debug(
+                "VoiceLive warmup failed | call=%s session=%s",
+                call_connection_id,
+                session_id,
+                exc_info=True,
+            )
+
+    task.add_done_callback(_consume_result)
+
+
+async def consume_voicelive_call_warmup(
+    app_state: Any,
+    *,
+    call_connection_id: str | None,
+    timeout_sec: float = _VOICELIVE_WARMUP_WAIT_SECONDS,
+) -> VoiceLivePreparedConnection | None:
+    """Return a pending warm VoiceLive connection, or None for cold-start fallback."""
+    if not app_state or not call_connection_id:
+        return None
+
+    registry, lock = _voicelive_warmup_registry(app_state)
+    async with lock:
+        task = registry.pop(call_connection_id, None)
+
+    if not task:
+        return None
+
+    try:
+        return await asyncio.wait_for(asyncio.shield(task), timeout=timeout_sec)
+    except asyncio.TimeoutError:
+        logger.debug(
+            "VoiceLive warmup not ready after %.0fms | call=%s",
+            timeout_sec * 1000,
+            call_connection_id,
+        )
+
+        async def _close_when_ready(done: asyncio.Task) -> None:
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                prepared = done.result()
+                if prepared:
+                    await prepared.close()
+
+        task.add_done_callback(lambda done: asyncio.create_task(_close_when_ready(done)))
+        return None
+    except Exception:
+        logger.debug("VoiceLive warmup consume failed | call=%s", call_connection_id, exc_info=True)
+        return None
+
+
+async def _prepare_voicelive_call_warmup(
+    *,
+    app_state: Any,
+    call_connection_id: str,
+    session_id: str,
+    scenario_name: str | None,
+    user_email: str | None,
+) -> VoiceLivePreparedConnection | None:
+    settings = get_settings()
+    connection_options = {
+        "max_msg_size": settings.ws_max_msg_size,
+        "heartbeat": settings.ws_heartbeat,
+        "timeout": settings.ws_timeout,
+    }
+
+    agents, effective_start_agent, connection_model, byom_query, system_vars = (
+        await _resolve_voicelive_warmup_config(
+            app_state=app_state,
+            session_id=session_id,
+            scenario_name=scenario_name,
+            settings=settings,
+            user_email=user_email,
+        )
+    )
+
+    credential = await VoiceLiveSDKHandler._build_credential(settings)
+    connection_cm = connect(
+        endpoint=settings.azure_voicelive_endpoint,
+        credential=credential,
+        model=connection_model,
+        connection_options=connection_options,
+        **({"query": byom_query} if byom_query else {}),
+    )
+    connection = await connection_cm.__aenter__()
+    prepared = VoiceLivePreparedConnection(
+        connection=connection,
+        connection_cm=connection_cm,
+        credential=credential,
+        settings=settings,
+        model=connection_model,
+        byom_query=byom_query,
+    )
+
+    try:
+        start_agent_obj = agents.get(effective_start_agent) if agents else None
+        if start_agent_obj is not None:
+            await start_agent_obj.apply_voicelive_session(
+                connection,
+                system_vars=system_vars,
+                say=None,
+                session_id=session_id,
+                call_connection_id=call_connection_id,
+            )
+            prepared.session_prepared = True
+        logger.info(
+            "[VoiceLive Warmup] prepared connection | call=%s session=%s model=%s agent=%s session_prepared=%s",
+            call_connection_id,
+            session_id,
+            connection_model,
+            effective_start_agent,
+            prepared.session_prepared,
+        )
+        return prepared
+    except Exception:
+        await prepared.close()
+        raise
+
+
+async def _resolve_voicelive_warmup_config(
+    *,
+    app_state: Any,
+    session_id: str,
+    scenario_name: str | None,
+    settings: Any,
+    user_email: str | None,
+) -> tuple[dict[str, Any], str, str, dict[str, str] | None, dict[str, Any]]:
+    if app_state and getattr(app_state, "unified_agents", None):
+        agents = app_state.unified_agents
+    else:
+        agents = discover_agents()
+
+    orchestrator_config = resolve_orchestrator_config(
+        session_id=session_id,
+        scenario_name=scenario_name,
+    )
+    if orchestrator_config and orchestrator_config.has_scenario and orchestrator_config.agents:
+        merged_agents = dict(agents)
+        merged_agents.update(orchestrator_config.agents)
+        agents = merged_agents
+
+    session_agent = get_session_agent(session_id)
+    if session_agent:
+        agents = dict(agents)
+        agents[session_agent.name] = session_agent
+
+    effective_start_agent = DEFAULT_START_AGENT
+    if session_agent:
+        effective_start_agent = session_agent.name
+    elif orchestrator_config and orchestrator_config.start_agent:
+        effective_start_agent = orchestrator_config.start_agent
+    elif getattr(settings, "start_agent", None):
+        effective_start_agent = settings.start_agent
+
+    connection_model = settings.azure_voicelive_model
+    byom_query: dict[str, str] | None = None
+    start_agent_obj = agents.get(effective_start_agent) if agents else None
+    if start_agent_obj is not None:
+        with contextlib.suppress(Exception):
+            vl_model = start_agent_obj.get_model_for_mode("voicelive")
+            if vl_model and getattr(vl_model, "deployment_id", None):
+                connection_model = vl_model.deployment_id
+        with contextlib.suppress(Exception):
+            byom_query = start_agent_obj.get_byom_query()
+
+    system_vars: dict[str, Any] = {"active_agent": effective_start_agent}
+    if user_email:
+        user_profile = await load_user_profile_by_email(user_email)
+        if user_profile:
+            system_vars.update(
+                {
+                    "session_profile": user_profile,
+                    "client_id": user_profile.get("client_id"),
+                    "customer_intelligence": user_profile.get("customer_intelligence", {}),
+                    "caller_name": user_profile.get("full_name"),
+                }
+            )
+            if user_profile.get("institution_name"):
+                system_vars["institution_name"] = user_profile["institution_name"]
+
+    return agents, effective_start_agent, connection_model, byom_query, system_vars
+
+
+__all__ = [
+    "VoiceLiveSDKHandler",
+    "VoiceLivePreparedConnection",
+    "consume_voicelive_call_warmup",
+    "start_voicelive_call_warmup",
+]

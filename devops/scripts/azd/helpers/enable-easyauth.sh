@@ -340,8 +340,14 @@ configure_federated_credential() {
         success "Updated federated credential on App Registration"
     else
         log "Creating federated identity credential on App Registration..."
-        
-        az ad app federated-credential create \
+
+        # The existence check above can return a false-empty result (e.g. Graph
+        # eventual consistency or a transient list failure swallowed by the
+        # `|| echo ""`). If the FIC actually exists, `create` fails with
+        # "already exists" and, under `set -e`, would abort the script before
+        # Steps 3-4 (secret + authConfig) run -- leaving auth half-configured.
+        # Treat "already exists" as recoverable and fall back to update.
+        if az ad app federated-credential create \
             --id "$APP_ID" \
             --parameters "{
                 \"name\": \"$fic_name\",
@@ -350,9 +356,23 @@ configure_federated_credential() {
                 \"audiences\": [\"$audience\"],
                 \"description\": \"Managed Identity as FIC for EasyAuth\"
             }" \
-            --output none
-        
-        success "Created federated credential on App Registration"
+            --output none 2>/dev/null; then
+            success "Created federated credential on App Registration"
+        else
+            warn "Create reported the credential already exists; updating instead..."
+            az ad app federated-credential update \
+                --id "$APP_ID" \
+                --federated-credential-id "$fic_name" \
+                --parameters "{
+                    \"name\": \"$fic_name\",
+                    \"issuer\": \"$ISSUER\",
+                    \"subject\": \"$UAMI_PRINCIPAL_ID\",
+                    \"audiences\": [\"$audience\"],
+                    \"description\": \"Managed Identity as FIC for EasyAuth\"
+                }" \
+                --output none
+            success "Updated existing federated credential on App Registration"
+        fi
     fi
 
     footer
@@ -366,19 +386,43 @@ configure_container_app_secret() {
     header "🔒 Step 3: Container App Secret"
 
     local secret_name="override-use-mi-fic-assertion-client-id"
-    
+
     log "Setting secret '$secret_name' with UAMI client ID..."
     log "UAMI Client ID: $UAMI_CLIENT_ID"
-    
-    # Azure Container Apps require secrets for the clientSecretSettingName
-    # When using FIC, we store the UAMI's client ID as the "secret"
-    az containerapp secret set \
+
+    # The UAMI client ID is the value stored in the magic secret. If it's empty
+    # the authConfig in Step 4 would reference a secret that resolves to nothing,
+    # which surfaces as an empty "Client secret setting name" in the portal and
+    # breaks the login flow. Fail loudly instead.
+    if [[ -z "$UAMI_CLIENT_ID" ]]; then
+        fail "UAMI client ID is empty; cannot create '$secret_name' secret. Aborting before auth config is written."
+    fi
+
+    # Azure Container Apps require a secret for the clientSecretSettingName.
+    # When using FIC, we store the UAMI's client ID as the "secret".
+    # Do NOT swallow errors here: if the secret fails to land, Step 4 would
+    # write an authConfig pointing at a non-existent secret.
+    if ! az containerapp secret set \
         --resource-group "$RESOURCE_GROUP" \
         --name "$CONTAINER_APP" \
         --secrets "${secret_name}=${UAMI_CLIENT_ID}" \
-        --output none 2>/dev/null || true
+        --output none; then
+        fail "Failed to set container app secret '$secret_name'. Aborting before auth config is written."
+    fi
 
-    success "Secret configured"
+    # Verify the secret is actually present before proceeding to Step 4.
+    local present
+    present=$(az containerapp secret list \
+        --resource-group "$RESOURCE_GROUP" \
+        --name "$CONTAINER_APP" \
+        --query "[?name=='${secret_name}'].name" \
+        -o tsv 2>/dev/null || echo "")
+
+    if [[ -z "$present" ]]; then
+        fail "Secret '$secret_name' was not found after creation. Aborting before auth config is written."
+    fi
+
+    success "Secret configured and verified"
     footer
 }
 
